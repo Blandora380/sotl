@@ -1,7 +1,7 @@
 use mod_api::{self, BlockState, BlockUpdateFlags, Flow, Hooks, LevelRef, ServerChatEvent, ServerHost, ServerTickEvent};
 use std::sync::Mutex;
 
-const LETTERS: &[u8] = b"ABCDEFGHILMNOPRSTW";
+const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const ROUND_TICKS: u32 = 60 * 20;
 const COUNTDOWN_TICKS: u32 = 10 * 20;
 const RESTORE_TICKS: u32 = 10 * 20;
@@ -35,6 +35,7 @@ struct State {
     idle_ticks: u32,
     letter: char,
     rng: u64,
+    weights: Vec<(char, f64)>,
     destroyed: Vec<([i32; 3], BlockState)>,
 }
 
@@ -51,6 +52,7 @@ impl Default for Mod {
                 idle_ticks: 0,
                 letter: 'A',
                 rng: 0x9E3779B97F4A7C15,
+                weights: Vec::new(),
                 destroyed: Vec::new(),
             }),
         }
@@ -68,11 +70,61 @@ fn roll(rng: &mut u64) -> char {
     LETTERS[(*rng % LETTERS.len() as u64) as usize] as char
 }
 
+fn initials(path: &str) -> [bool; 26] {
+    let mut seen = [false; 26];
+    for w in path.split(|c: char| c == '_' || c == '-' || c.is_whitespace()) {
+        if let Some(c) = w.chars().next() {
+            let c = c.to_ascii_uppercase();
+            if c.is_ascii_uppercase() {
+                seen[(c as u8 - b'A') as usize] = true;
+            }
+        }
+    }
+    seen
+}
+
 fn keeps(name: &str, letter: char) -> bool {
-    let id = name.rsplit(':').next().unwrap_or(name);
-    id.split('_')
-        .filter_map(|w| w.chars().next())
-        .any(|c| c.to_ascii_uppercase() == letter)
+    let path = name.rsplit(':').next().unwrap_or(name);
+    initials(path)[(letter as u8 - b'A') as usize]
+}
+
+fn weights(host: &mut dyn ServerHost) -> Vec<(char, f64)> {
+    let mut counts = [0u32; 26];
+    if let Some(ids) = host.registry_entries("minecraft:block") {
+        for id in ids {
+            let name = id.to_string();
+            let path = name.rsplit(':').next().unwrap_or("");
+            for (i, hit) in initials(path).iter().enumerate() {
+                if *hit {
+                    counts[i] += 1;
+                }
+            }
+        }
+    }
+    counts
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c >= 10)
+        .map(|(i, c)| ((b'A' + i as u8) as char, (*c as f64) * (*c as f64)))
+        .collect()
+}
+
+fn pick(weights: &[(char, f64)], rng: &mut u64) -> char {
+    let total: f64 = weights.iter().map(|w| w.1).sum();
+    if total <= 0.0 {
+        return roll(rng);
+    }
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 7;
+    *rng ^= *rng << 17;
+    let mut r = (*rng % 1_000_000) as f64 / 1_000_000.0 * total;
+    for (c, w) in weights {
+        if r < *w {
+            return *c;
+        }
+        r -= *w;
+    }
+    weights[weights.len() - 1].0
 }
 
 fn collect(host: &mut dyn ServerHost) -> Option<(LevelRef, Vec<(i32, i32, i32)>)> {
@@ -119,7 +171,15 @@ impl Mod {
             }
             Phase::Spinning { rolls, tick } => {
                 if tick % ROLL_EVERY == 0 {
-                    s.letter = roll(&mut s.rng);
+                    if rolls == 1 {
+                        if s.weights.is_empty() {
+                            s.weights = weights(host);
+                        }
+                        let w = s.weights.clone();
+                        s.letter = pick(&w, &mut s.rng);
+                    } else {
+                        s.letter = roll(&mut s.rng);
+                    }
                     let shown = s.letter;
                     bar(host, &format!("Spinning... {shown}"));
                     if rolls == 1 {
