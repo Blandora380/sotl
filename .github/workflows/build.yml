@@ -1,0 +1,35 @@
+name: build-hmod
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust 1.99.1
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: horizon-mod-tool-${{ runner.os }}-1
+
+      - name: Install cargo-horizon-mod
+        run: |
+          command -v cargo-horizon-mod || cargo install --locked --git https://gitlab.com/horizon-rust/horizon cargo-horizon-mod
+
+      - name: Build
+        run: cargo horizon-mod build --wasm
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sotl-hmod
+          path: target/horizon-mod/*.hmod
