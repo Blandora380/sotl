@@ -11,7 +11,7 @@ jobs:
 
       - name: Rust 1.99.1
         run: |
-          rustup toolchain install 1.99.1 --profile minimal
+          rustup toolchain install 1.99.1 --profile minimal --component rust-src
           rustup default 1.99.1
 
       - uses: actions/cache@v4
