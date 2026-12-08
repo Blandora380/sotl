@@ -9,6 +9,10 @@ const ROLLS: u32 = 15;
 const ROLL_EVERY: u32 = 2;
 const CHUNK_RADIUS: i32 = 1;
 const HEIGHT_MARGIN: i32 = 2;
+const KEEP_ALWAYS: &[&str] = &[
+    "chest", "barrel", "shulker_box", "furnace", "smoker", "hopper", "dispenser",
+    "dropper", "brewing_stand", "lectern", "jukebox", "sign", "skull", "head",
+];
 
 struct Job {
     level: LevelRef,
@@ -60,14 +64,20 @@ impl Default for Mod {
 }
 
 fn bar(host: &mut dyn ServerHost, text: &str) {
-    host.run_command(&format!("title @a actionbar {{\"text\":\"{text}\"}}"));
+    let _ = host
+        .commands()
+        .run_command(&format!("title @a actionbar {{\"text\":\"{text}\"}}"));
 }
 
-fn roll(rng: &mut u64) -> char {
+fn next_rng(rng: &mut u64) -> u64 {
     *rng ^= *rng << 13;
     *rng ^= *rng >> 7;
     *rng ^= *rng << 17;
-    LETTERS[(*rng % LETTERS.len() as u64) as usize] as char
+    *rng
+}
+
+fn roll(rng: &mut u64) -> char {
+    LETTERS[(next_rng(rng) % LETTERS.len() as u64) as usize] as char
 }
 
 fn initials(path: &str) -> [bool; 26] {
@@ -83,9 +93,17 @@ fn initials(path: &str) -> [bool; 26] {
     seen
 }
 
-fn keeps(name: &str, letter: char) -> bool {
-    let path = name.rsplit(':').next().unwrap_or(name);
+fn path_of(full: &str) -> &str {
+    let id = full.split('[').next().unwrap_or("");
+    id.rsplit(':').next().unwrap_or(id)
+}
+
+fn keeps(path: &str, letter: char) -> bool {
     initials(path)[(letter as u8 - b'A') as usize]
+}
+
+fn protected(path: &str) -> bool {
+    path.ends_with("air") || KEEP_ALWAYS.iter().any(|k| path.contains(k))
 }
 
 fn weights(host: &mut dyn ServerHost) -> Vec<(char, f64)> {
@@ -114,10 +132,7 @@ fn pick(weights: &[(char, f64)], rng: &mut u64) -> char {
     if total <= 0.0 {
         return roll(rng);
     }
-    *rng ^= *rng << 13;
-    *rng ^= *rng >> 7;
-    *rng ^= *rng << 17;
-    let mut r = (*rng % 1_000_000) as f64 / 1_000_000.0 * total;
+    let mut r = (next_rng(rng) % 1_000_000) as f64 / 1_000_000.0 * total;
     for (c, w) in weights {
         if r < *w {
             return *c;
@@ -133,9 +148,9 @@ fn collect(host: &mut dyn ServerHost) -> Option<(LevelRef, Vec<(i32, i32, i32)>)
     let mut chunks: Vec<(i32, i32, i32)> = Vec::new();
     for p in players {
         let entity = p.entity();
-        let Some(pos) = host.entity_block_position(entity) else { continue };
+        let Some(pos) = entity.block_position(&*host) else { continue };
         if level.is_none() {
-            level = host.entity_level(entity);
+            level = entity.level(&*host);
         }
         let start = pos[1] + HEIGHT_MARGIN;
         let (cx, cz) = (pos[0] >> 4, pos[2] >> 4);
@@ -202,16 +217,9 @@ impl Mod {
                     match collect(host) {
                         Some((level, chunks)) if !chunks.is_empty() => {
                             let top = chunks.iter().map(|c| c.2).max().unwrap_or(0);
+                            let min_y = level.height(&*host).map(|h| h.0).unwrap_or(-64);
                             s.destroyed.clear();
-                            Phase::Destroying(Job {
-                                level,
-                                chunks,
-                                min_y: host.min_y(),
-                                y: top,
-                                ci: 0,
-                                x: 0,
-                                z: 0,
-                            })
+                            Phase::Destroying(Job { level, chunks, min_y, y: top, ci: 0, x: 0, z: 0 })
                         }
                         _ => Phase::Idle,
                     }
@@ -234,13 +242,11 @@ impl Mod {
                                     let pos = [cx * 16 + job.x, job.y, cz * 16 + job.z];
                                     job.z += 1;
                                     work += 1;
-                                    if let Some(state) = host.block_state(pos) {
-                                        let name = host.state_block(state).map(|n| n.to_owned());
-                                        let has_entity = host.block_state_block_entity_type(state).is_some();
-                                        if let Some(name) = name {
-                                            let air = name.ends_with("air");
-                                            if !air && !has_entity && !keeps(&name, letter) {
-                                                if host.level_remove_block(job.level, pos, false) {
+                                    if let Some(state) = job.level.block_state(&*host, pos) {
+                                        if let Some(full) = host.block_state_string(state) {
+                                            let path = path_of(&full);
+                                            if !protected(path) && !keeps(path, letter) {
+                                                if job.level.remove_block(host, pos, false) {
                                                     s.destroyed.push((pos, state));
                                                 }
                                             }
@@ -279,7 +285,7 @@ impl Mod {
                 while index > 0 {
                     index -= 1;
                     let (pos, state) = s.destroyed[index];
-                    let _ = host.level_set_block(level, pos, state, BlockUpdateFlags::CLIENTS);
+                    let _ = level.set_block(host, pos, state, BlockUpdateFlags::CLIENTS);
                     work += 1;
                     if work % 256 == 0 && !host.server_has_time() {
                         break;
